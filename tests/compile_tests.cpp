@@ -214,6 +214,79 @@ TEST_CASE("test no simplify") {
   set_compile_mode(CompileMode::enabled);
 }
 
+// Removing the stop_gradient appends its parents (a, c) after y's own
+// parent (b), so y's parents are not in tape order. Merging b into a then
+// masks the outer loop's array before c is visited.
+auto merge_out_of_order(const std::vector<array>& inputs, int extra) {
+  auto y = inputs[0] * 2.0f;
+  auto s = stop_gradient(y);
+  auto a = sin(s);
+  auto b = sin(y);
+  auto c = sin(s);
+  auto out = (a + b) + matmul(c, inputs[1]);
+  // Distinct readers of y, to take the grouped (N > 100) merge path
+  for (int i = 0; i < extra; ++i) {
+    out = out + (y + array(static_cast<float>(i)));
+  }
+  return std::vector<array>{out};
+}
+
+TEST_CASE("test simplify merge into orphaned array") {
+  set_compile_mode(CompileMode::no_fuse);
+  auto x = ones({2, 2});
+  auto w = ones({2, 2});
+  for (int extra : {0, 101}) {
+    CAPTURE(extra);
+    auto fun = [extra](const std::vector<array>& inputs) {
+      return merge_out_of_order(inputs, extra);
+    };
+    auto out = compile(fun)({x, w})[0];
+
+    // Walk back to (a + b) + matmul(c, w), before eval detaches the graph
+    auto root = out;
+    for (int i = 0; i < extra; ++i) {
+      REQUIRE_EQ(root.inputs().size(), 2);
+      root = root.inputs()[0];
+    }
+    REQUIRE_EQ(root.inputs().size(), 2);
+    auto ab = root.inputs()[0];
+    auto mm = root.inputs()[1];
+    REQUIRE_EQ(ab.inputs().size(), 2);
+    REQUIRE_EQ(mm.inputs().size(), 2);
+    auto c = mm.inputs()[0];
+    CHECK_EQ(ab.inputs()[0].id(), ab.inputs()[1].id());
+    CHECK_EQ(ab.inputs()[0].id(), c.id());
+
+    auto expected = merge_out_of_order({x, w}, extra)[0];
+    CHECK(allclose(out, expected).item<bool>());
+  }
+
+  // Same out-of-order parents, from merging y2 into y1 instead
+  auto cse_out_of_order = [](const std::vector<array>& inputs) {
+    auto y1 = exp(inputs[0]);
+    auto y2 = exp(inputs[0]);
+    auto d = cos(y1);
+    auto a = sin(y2);
+    auto b = sin(y1);
+    auto c = sin(y2);
+    return std::vector<array>{(d + a + b) + matmul(c, inputs[1])};
+  };
+  auto out = compile(cse_out_of_order)({x, w})[0];
+  REQUIRE_EQ(out.inputs().size(), 2);
+  auto dab = out.inputs()[0];
+  auto mm = out.inputs()[1];
+  REQUIRE_EQ(dab.inputs().size(), 2);
+  REQUIRE_EQ(dab.inputs()[0].inputs().size(), 2);
+  REQUIRE_EQ(mm.inputs().size(), 2);
+  auto a = dab.inputs()[0].inputs()[1];
+  auto b = dab.inputs()[1];
+  auto c = mm.inputs()[0];
+  CHECK_EQ(a.id(), b.id());
+  CHECK_EQ(a.id(), c.id());
+  CHECK(allclose(out, cse_out_of_order({x, w})[0]).item<bool>());
+  set_compile_mode(CompileMode::enabled);
+}
+
 auto multi_one(const std::vector<array>&) {
   auto a = array(1.0);
   auto b = array(2.0);

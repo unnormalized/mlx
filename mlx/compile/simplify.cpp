@@ -240,6 +240,11 @@ void compile_simplify(
                     continue;
                   }
                   try_merge(group[i], group[j]);
+                  // If group[i] is orphaned, the array it merged into
+                  // handles the rest of the group
+                  if (mask[group[i]]) {
+                    break;
+                  }
                 }
               }
             }
@@ -253,6 +258,11 @@ void compile_simplify(
                   continue;
                 }
                 try_merge(i, j);
+                // If i is orphaned, the array it merged into handles the
+                // rest of the parents
+                if (mask[i]) {
+                  break;
+                }
               }
             }
           }
